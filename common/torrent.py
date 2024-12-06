@@ -1,0 +1,73 @@
+import hashlib
+import os
+import time
+from common.utils import bencode  # Sử dụng hàm bencode từ hash_dong.py
+
+
+class TorrentMetaInfo:
+    PIECE_LENGTH = 512 * 1024  # 512KB
+
+    def __init__(self):
+        self.announce = ""      # URL của tracker
+        self.creation_date = int(time.time())
+        self.info = {
+            "piece length": self.PIECE_LENGTH,
+            "pieces": [],       # Danh sách SHA1 hash của từng piece
+            "name": "",        # Tên của torrent
+            "files": []        # Thông tin về các file trong torrent
+        }
+
+    def create_torrent(self, file_path, tracker_url):
+        """Tạo torrent từ file."""
+        self.announce = tracker_url
+
+        if os.path.isfile(file_path):
+            return self._create_single_file_torrent(file_path)
+        return self._create_multi_file_torrent(file_path)
+
+    def _create_single_file_torrent(self, file_path):
+        """Tạo torrent cho một file đơn."""
+        self.info["name"] = os.path.basename(file_path)
+        self.info["length"] = os.path.getsize(file_path)
+
+        with open(file_path, "rb") as f:
+            while True:
+                piece = f.read(self.PIECE_LENGTH)
+                if not piece:
+                    break
+                piece_hash = hashlib.sha1(piece).digest()
+                self.info["pieces"].append(piece_hash)
+
+        return self.get_info_hash()
+
+    def get_info_hash(self):
+        """Tính toán info_hash của torrent."""
+        info_encoded = bencode(self.info)
+        return hashlib.sha1(info_encoded).hexdigest()
+
+    def get_magnet_link(self, tracker_url):
+        """Tạo magnet link."""
+        info_hash = self.get_info_hash()
+        return f"magnet:?xt=urn:btih:{info_hash}&tr={tracker_url}"
+
+    @staticmethod
+    def parse_magnet_link(magnet_link: str) -> dict:
+        """Parse magnet link để lấy info_hash và tracker_url."""
+        if not magnet_link.startswith("magnet:?"):
+            raise ValueError("Invalid magnet link format")
+
+        params = {}
+        # Tách các tham số từ magnet link
+        parts = magnet_link[8:].split("&")
+        for part in parts:
+            if "=" in part:
+                key, value = part.split("=", 1)
+                if key == "xt" and value.startswith("urn:btih:"):
+                    params["info_hash"] = value[9:]  # Bỏ "urn:btih:"
+                elif key == "tr":
+                    params["tracker_url"] = value
+
+        if "info_hash" not in params:
+            raise ValueError("Missing info_hash in magnet link")
+
+        return params
