@@ -5,6 +5,7 @@ import socket
 import threading
 from threading import Thread, Timer
 import time
+import base64
 from operator import itemgetter
 from itertools import groupby
 
@@ -12,6 +13,7 @@ from common.utils import generate_random_port
 from common.utils import set_socket
 from common.utils import free_socket
 from common.torrent import TorrentMetaInfo
+from common.utils import BitField
 
 
 class Client:
@@ -38,7 +40,7 @@ class Client:
 
         # Tạo socket để lắng nghe yêu cầu từ các peer khác
         self.upload_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.upload_socket.bind(('localhost', self.port))
+        self.upload_socket.bind(('0.0.0.0', self.port))
         self.upload_socket.listen(5)
         print(
             f"{self.peer_id} đang lắng nghe các yêu cầu tải xuống tại cổng {self.port}.")
@@ -51,6 +53,8 @@ class Client:
             f"{self.peer_id} đã kết nối keepalive với Tracker tại cổng {self.tracker_port}.")
 
         self.download_threads = {}  # Thêm dict để theo dõi các thread download
+        self.piece_manager = {}  # Dict lưu bitfield cho mỗi file đang tải
+        self.piece_data = {}     # Dict lưu dữ liệu pieces đã tải
 
     def calculate_info_hash(self, file_name):
         """Tính mã hash cho tên file dùng hàm SHA-1."""
@@ -58,31 +62,40 @@ class Client:
 
     def send_request(self, event, info_hash):
         """Gửi yêu cầu đến Tracker với sự kiện cụ thể."""
-        request = {
-            "info_hash": info_hash,
-            "peer_id": self.peer_id,
-            "port": self.port,
-            "downloaded": self.downloaded,
-            "event": event
-        }
+        try:
+            request = {
+                "info_hash": info_hash,
+                "peer_id": self.peer_id,
+                "port": self.port,
+                "downloaded": self.downloaded,
+                "event": event
+            }
 
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.connect((self.tracker_host, self.tracker_port))
-            sock.sendall(json.dumps(request).encode())
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.connect((self.tracker_host, self.tracker_port))
+                sock.sendall(json.dumps(request).encode())
 
-            # Nhận phản hồi từ Tracker
-            response = sock.recv(1024).decode()
+                # Nhận phản hồi từ Tracker
+                response = sock.recv(4096).decode()
+                if not response:
+                    print("Không nhận được phản hồi từ Tracker")
+                    return {}
 
-            # Kiểm tra xem response có dữ liệu hay không
-            if not response:
-                print("Không nhận được phản hồi từ Tracker hoặc nhận phản hồi rỗng.")
-                return {}  # Trả về một dictionary trống để tránh lỗi
+                try:
+                    response_data = json.loads(response)
+                    # Thêm tên file vào thông tin peer
+                    if "peers" in response_data:
+                        for peer in response_data["peers"]:
+                            peer["name"] = self._get_filename_from_hash(
+                                info_hash)
+                    return response_data
+                except json.JSONDecodeError as e:
+                    print(f"Lỗi khi giải mã JSON: {e}")
+                    return {}
 
-            try:
-                return json.loads(response)
-            except json.JSONDecodeError:
-                print(f"Lỗi khi giải mã JSON: {response}")
-                return {}  # Trả về dictionary trống nếu JSON không hợp lệ
+        except Exception as e:
+            print(f"Lỗi khi gửi request đến Tracker: {e}")
+            return {}
 
     def upload(self, path, is_folder=False):
         """Đăng ký file hoặc folder với Tracker để chia sẻ."""
@@ -265,139 +278,391 @@ class Client:
         except Exception as e:
             print(f"Lỗi khi chia file owners: {e}")
 
-    def download(self, magnet_link=None, file_name=None):
-        """Tải file từ magnet link hoặc tên file."""
+    def download(self, magnet_link):
+        """Download file từ magnet link."""
         try:
             # Parse magnet link
             magnet_info = TorrentMetaInfo.parse_magnet_link(magnet_link)
             info_hash = magnet_info["info_hash"]
-            file_name = magnet_info["name"]
-            is_folder = magnet_info.get("is_folder", False)
+            file_name = magnet_info["name"]  # Lấy tên file từ magnet link
 
-            if is_folder:
-                return self.download_folder(magnet_link)
+            print(f"Bắt đầu tải file '{file_name}'...")
 
-            # Tạo thread mới cho việc tải file
+            # Tạo thread mới để tải file
             download_thread = Thread(
                 target=self._download_single_file,
-                args=(file_name, info_hash),
+                # Truyền thêm magnet_info
+                args=(file_name, info_hash, magnet_info),
                 daemon=True
             )
             self.download_threads[file_name] = download_thread
             download_thread.start()
-            return True
 
         except Exception as e:
-            print(f"Lỗi khi tải file: {e}")
-            return False
+            print(f"Lỗi khi bắt đầu download: {e}")
 
-    def _download_single_file(self, file_name, info_hash):
+    def _distribute_pieces(self, num_pieces, peers):
+        """Phân phối pieces cho các peers."""
+        assignments = {}
+        # Sử dụng peer_id làm key thay vì cả dict peer
+        for peer in peers:
+            assignments[peer['peer_id']] = []
+
+        # Phân phối pieces theo round-robin
+        for piece_index in range(num_pieces):
+            peer = peers[piece_index % len(peers)]
+            assignments[peer['peer_id']].append(piece_index)
+
+        # In thông tin phân phối
+        for peer_id, pieces in assignments.items():
+            print(f"Peer {peer_id} được phân công tải pieces: {pieces}")
+
+        # Trả về dict với cấu trúc {peer_id: (peer_dict, piece_indices)}
+        return {peer_id: (next(p for p in peers if p['peer_id'] == peer_id), pieces)
+                for peer_id, pieces in assignments.items()}
+
+    def _download_single_file(self, file_name, info_hash, magnet_info):
         """Hàm mới để xử lý tải một file đơn trong thread riêng."""
         try:
             print(f"Bắt đầu tải file '{file_name}'...")
 
-            # Kiểm tra file đã tồn tại
-            file_path = os.path.join(self.repo_folder, file_name)
-            if os.path.exists(file_path):
-                print(f"File '{file_name}' đã có sẵn trong thư mục của bạn.")
-                return
-
-            # Lấy danh sách peers
+            # Lấy danh sách peers từ tracker
             response = self.send_request("get_peers", info_hash)
             peers = response.get("peers", [])
             if not peers:
                 print("Không có peer nào có file này.")
                 return
+            print(f"Tìm thấy {len(peers)} peers có file")
 
+            # Thêm thông tin file vào peers
+            for peer in peers:
+                peer["name"] = file_name
+
+            # Lấy thông tin torrent từ peer đầu tiên
             print(
-                f"Sẽ tải từ {len(peers)} peers: {[p['peer_id'] for p in peers]}")
-
-            # Lấy kích thước file
-            file_size = self.ask_file_size(file_name, peers[0])
-            if file_size == -1:
-                print("Không thể lấy kích thước file")
+                f"Đang lấy thông tin torrent từ peer {peers[0]['peer_id']}...")
+            torrent_info = self._get_torrent_info(peers[0], info_hash)
+            if not torrent_info:
+                print("Không thể lấy thông tin torrent")
                 return
 
-            # Tải file
-            if self._download_file(file_name, file_size, peers):
-                print(f"Tải thành công file '{file_name}'")
-                self.send_request("completed", info_hash)
-            else:
-                print(f"Không thể tải file '{file_name}'")
+            # Khởi tạo piece manager
+            num_pieces = len(torrent_info["pieces"])
+            print(f"Đã lấy được thông tin torrent: {num_pieces} pieces")
+            self.piece_manager[file_name] = BitField(num_pieces)
+            self.piece_data[file_name] = [None] * num_pieces
+            print(f"Khởi tạo BitField cho {num_pieces} pieces")
+
+            # Phân phối pieces cho các peers
+            piece_assignments = self._distribute_pieces(num_pieces, peers)
+
+            # Tải pieces song song từ các peers được phân công
+            piece_threads = []
+            for peer_id, (peer, piece_indices) in piece_assignments.items():
+                for piece_index in piece_indices:
+                    thread = Thread(
+                        target=self._download_piece,
+                        args=(file_name, piece_index, [peer], torrent_info),
+                        daemon=True
+                    )
+                    piece_threads.append(thread)
+                    thread.start()
+                    print(
+                        f"Tạo thread tải piece {piece_index} từ peer {peer_id}")
+
+            print(f"Đã tạo {len(piece_threads)} threads để tải pieces")
+
+            # Đợi và theo dõi tiến độ tải
+            while True:
+                completed_pieces = sum(1 for i in range(num_pieces)
+                                       if self.piece_manager[file_name].has_piece(i))
+                print(
+                    f"Tiến độ: {completed_pieces}/{num_pieces} pieces ({(completed_pieces/num_pieces)*100:.1f}%)")
+
+                # Kiểm tra xem tất cả pieces đã ho��n thành chưa
+                if completed_pieces == num_pieces:
+                    print("Tất cả pieces đã tải xong, bắt đầu ghép file...")
+                    self._assemble_file(file_name, torrent_info)
+                    print(f"Đã ghép file thành công: {file_name}")
+                    self.send_request("completed", info_hash)
+                    break
+                elif all(not thread.is_alive() for thread in piece_threads):
+                    # Nếu tất cả threads đã kết thúc nhưng chưa đủ pieces
+                    missing_pieces = [i for i in range(num_pieces)
+                                      if not self.piece_manager[file_name].has_piece(i)]
+                    if missing_pieces:
+                        print(
+                            f"Không thể tải đủ pieces cho file '{file_name}'")
+                        print(f"Các piece bị thiếu: {missing_pieces}")
+                    else:
+                        print("Tất cả pieces đã tải xong, bắt đầu ghép file...")
+                        self._assemble_file(file_name, torrent_info)
+                        print(f"Đã ghép file thành công: {file_name}")
+                        self.send_request("completed", info_hash)
+                    break
+                time.sleep(1)
 
         except Exception as e:
             print(f"Lỗi khi tải file {file_name}: {e}")
+            import traceback
+            traceback.print_exc()
         finally:
-            # Xóa thread khỏi dict khi hoàn thành
-            if file_name in self.download_threads:
-                del self.download_threads[file_name]
+            # Cleanup
+            if file_name in self.piece_manager:
+                del self.piece_manager[file_name]
+            if file_name in self.piece_data:
+                del self.piece_data[file_name]
 
-    def _get_torrent_info(self, peer, info_hash):
-        """Get torrent metadata from peer."""
+    def _download_piece(self, file_name, piece_index, peers, torrent_info):
+        """Tải một piece từ peers được phân công."""
+        piece_length = torrent_info["piece length"]
+        file_size = torrent_info["length"]
+
+        # Tính offset và length cho piece cuối
+        start_offset = piece_index * piece_length
+        if piece_index == len(torrent_info["pieces"]) - 1:
+            piece_length = file_size - start_offset
+
+        for peer in peers:  # Giờ chỉ có một peer được phân công
+            try:
+                print(
+                    f"Đang tải piece {piece_index} từ peer {peer['peer_id']}...")
+                piece_data = self._request_piece(
+                    peer,
+                    file_name,
+                    start_offset,
+                    piece_length
+                )
+
+                if piece_data:
+                    # Verify piece hash
+                    piece_hash = hashlib.sha1(piece_data).digest()
+                    if piece_hash == torrent_info["pieces"][piece_index]:
+                        print(
+                            f"Piece {piece_index} đã tải và verify thành công từ peer {peer['peer_id']}")
+                        self.piece_data[file_name][piece_index] = piece_data
+                        self.piece_manager[file_name].set_piece(piece_index)
+                        return True
+                    else:
+                        print(
+                            f"Piece {piece_index} verify thất bại từ peer {peer['peer_id']}")
+                else:
+                    print(
+                        f"Không nhận được dữ liệu cho piece {piece_index} từ peer {peer['peer_id']}")
+
+            except Exception as e:
+                print(
+                    f"Lỗi khi tải piece {piece_index} từ {peer['peer_id']}: {e}")
+                continue
+
+        print(f"Không thể tải piece {piece_index} từ peer được phân công")
+        return False
+
+    def _request_piece(self, peer, file_name, offset, length):
+        """Gửi request lấy piece từ peer."""
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
                 sock.connect((peer['ip'], peer['port']))
                 request = {
-                    "type": "get_torrent_info",
-                    "info_hash": info_hash,
-                    "filename": peer.get('filename')
+                    "type": "get_piece",
+                    "filename": file_name,
+                    "offset": offset,
+                    "length": length
                 }
                 sock.sendall(json.dumps(request).encode())
-                response = json.loads(sock.recv(4096).decode())
-                print("Response:", response)
-                return response.get("info")
+
+                # Nhận response với timeout
+                sock.settimeout(10)  # Thêm timeout 10 giây
+                response_data = b""
+                while True:
+                    try:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        response_data += chunk
+                    except socket.timeout:
+                        print("Timeout khi nhận response")
+                        break
+
+                if response_data:
+                    response = json.loads(response_data.decode())
+                    if response.get("status") == "ok":
+                        piece_data = base64.b64decode(response["data"])
+                        print(
+                            f"Đã nhận được piece data: {len(piece_data)} bytes")
+                        return piece_data
+                    else:
+                        print(f"Lỗi từ peer: {response.get('message')}")
+                else:
+                    print("Không nhận được response data")
+
+        except Exception as e:
+            print(f"Lỗi request piece: {e}")
+            import traceback
+            traceback.print_exc()
+        return None
+
+    def _assemble_file(self, file_name, torrent_info):
+        """Ghép các pieces thành file hoàn chỉnh."""
+        output_path = os.path.join(self.repo_folder, file_name)
+        with open(output_path, 'wb') as f:
+            for piece_data in self.piece_data[file_name]:
+                if piece_data:
+                    f.write(piece_data)
+
+    def _get_torrent_info(self, peer, info_hash, filename=None):
+        """Get torrent metadata from peer."""
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.connect((peer['ip'], peer['port']))
+
+                # Sử dụng filename từ tham số hoặc từ peer info
+                if filename is None:
+                    filename = peer.get('name')
+                if not filename:
+                    print("Không có tên file trong thông tin peer")
+                    return None
+
+                print(f"Requesting torrent info for file: {filename}")
+                request = {
+                    "type": "get_torrent_info",
+                    "info_hash": info_hash,
+                    "filename": filename
+                }
+
+                # Gửi request
+                sock.sendall(json.dumps(request).encode())
+
+                # Nhận response
+                response_data = b""
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    response_data += chunk
+
+                if not response_data:
+                    print("Không nhận được response từ peer")
+                    return None
+
+                response = json.loads(response_data.decode())
+                print(f"Received response: {response}")  # Debug print
+
+                if response.get("status") == "ok":
+                    info = response.get("info")
+                    # Convert hex strings back to bytes
+                    info["pieces"] = [bytes.fromhex(p) for p in info["pieces"]]
+                    return info
+                else:
+                    print(f"Lỗi: {response.get('message')}")
+                    return None
+
         except Exception as e:
             print(f"Lỗi khi lấy thông tin torrent: {e}")
+            import traceback
+            traceback.print_exc()
             return None
 
-    def _download_file(self, relative_path, file_size, peers, folder_name=None):
-        """Download một file (có thể là file đơn hoặc file trong folder)."""
+    def _get_filename_from_hash(self, info_hash):
+        """Get filename from info_hash by checking repo directory."""
         try:
-            # Xác định đường dẫn đầy đủ
-            full_path = relative_path
+            for filename in os.listdir(self.repo_folder):
+                file_path = os.path.join(self.repo_folder, filename)
+                if os.path.isfile(file_path):
+                    torrent = TorrentMetaInfo()
+                    tracker_url = f"http://{self.tracker_host}:{self.tracker_port}"
+                    test_hash = torrent.create_torrent(file_path, tracker_url)
+                    if test_hash == info_hash:
+                        return filename
+            return None
+        except Exception as e:
+            print(f"Lỗi khi tìm filename từ hash: {e}")
+            return None
+
+    def _download_file(self, file_path, file_size, peers, folder_name=None):
+        """Download một file từ peers."""
+        try:
+            # Xác định đường dẫn đích
             if folder_name:
-                full_path = os.path.join(folder_name, relative_path)
+                dest_path = os.path.join(
+                    self.repo_folder, folder_name, file_path)
+                # Đảm bảo thư mục cha tồn tại
+                os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+            else:
+                dest_path = os.path.join(self.repo_folder, file_path)
 
-            # Khởi tạo danh sách chunks cho file này
-            self.downloaded_files[full_path] = []
+            print(
+                f"Sẽ tải từ {len(peers)} peers: {[p['peer_id'] for p in peers]}")
 
-            # Phân chia file cho các peers
-            self.split_file_owners(
-                file_owners=peers,
-                filename=full_path,
-                file_size=file_size
-            )
+            # Tạo torrent info cho file
+            full_path = os.path.join(
+                folder_name, file_path) if folder_name else file_path
+            info_hash = self.calculate_info_hash(full_path)
 
-            if self.downloaded_files.get(full_path):
-                sorted_chunks = sorted(
-                    self.downloaded_files[full_path],
-                    key=lambda x: x['range'][0]
-                )
+            # Lấy thông tin torrent từ peer đầu tiên
+            print(
+                f"Đang lấy thông tin torrent từ peer {peers[0]['peer_id']}...")
+            torrent_info = self._get_torrent_info(
+                peers[0], info_hash, full_path)
+            if not torrent_info:
+                print("Không thể lấy thông tin torrent")
+                return False
 
-                # Xác định đường dẫn output
-                if folder_name:
-                    output_path = os.path.join(
-                        self.repo_folder, folder_name, relative_path)
-                    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-                else:
-                    output_path = os.path.join(self.repo_folder, relative_path)
-                    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+            # Tạo magnet info cho file trong folder
+            magnet_info = {
+                "info_hash": info_hash,
+                "name": full_path,
+                "length": file_size
+            }
 
-                # Ghép file từ các chunks
-                with open(output_path, 'wb') as f:
-                    for chunk in sorted_chunks:
-                        if chunk.get('encoding') == 'base64':
-                            import base64
-                            data = base64.b64decode(chunk['data'])
-                        else:
-                            data = chunk['data']
-                        f.write(data)
-                return True
-            return False
+            # Khởi tạo piece manager và piece data cho file này
+            num_pieces = len(torrent_info["pieces"])
+            self.piece_manager[full_path] = BitField(num_pieces)
+            self.piece_data[full_path] = [None] * num_pieces
+
+            # Phân phối pieces cho các peers
+            piece_assignments = self._distribute_pieces(num_pieces, peers)
+
+            # Tải pieces song song từ các peers được phân công
+            piece_threads = []
+            for peer_id, (peer, piece_indices) in piece_assignments.items():
+                for piece_index in piece_indices:
+                    thread = Thread(
+                        target=self._download_piece,
+                        args=(full_path, piece_index, [peer], torrent_info),
+                        daemon=True
+                    )
+                    piece_threads.append(thread)
+                    thread.start()
+
+            # Đợi và theo dõi tiến độ tải
+            while True:
+                completed_pieces = sum(1 for i in range(num_pieces)
+                                       if self.piece_manager[full_path].has_piece(i))
+                print(
+                    f"Tiến độ: {completed_pieces}/{num_pieces} pieces ({(completed_pieces/num_pieces)*100:.1f}%)")
+
+                if completed_pieces == num_pieces:
+                    print("Tất cả pieces đã tải xong, bắt đầu ghép file...")
+                    self._assemble_file(full_path, torrent_info)
+                    print(f"Đã ghép file thành công: {file_path}")
+                    return True
+                elif all(not thread.is_alive() for thread in piece_threads):
+                    print(f"Không thể tải đủ pieces cho file '{file_path}'")
+                    return False
+                time.sleep(1)
 
         except Exception as e:
-            print(f"Lỗi khi tải file {relative_path}: {e}")
+            print(f"Lỗi khi download file: {e}")
+            import traceback
+            traceback.print_exc()
             return False
+        finally:
+            # Cleanup
+            if full_path in self.piece_manager:
+                del self.piece_manager[full_path]
+            if full_path in self.piece_data:
+                del self.piece_data[full_path]
 
     def download_from_peer(self, peer, file_name):
         """Kết nối và tải file từ một peer cụ thể."""
@@ -406,7 +671,7 @@ class Client:
                 sock.connect((peer['ip'], peer['port']))
                 sock.sendall(file_name.encode())  # Yêu cầu file từ peer
 
-                # Nhận phần dữ liệu đầu tiên và kiểm tra nếu là lỗi
+                # Nhận phản dữ liệu đầu tiên và kiểm tra nếu là lỗi
                 first_chunk = sock.recv(1024)
                 if first_chunk == b"ERROR: File not found":
                     print(
@@ -426,63 +691,129 @@ class Client:
 
             return True
         except Exception as e:
-            print(f"Lỗi khi t���i từ peer {peer['peer_id']}: {e}")
+            print(f"Lỗi khi tải từ peer {peer['peer_id']}: {e}")
             return False
 
     def handle_peer_requests(self):
-        """Lắng nghe các yêu cầu tải file từ các peer khác."""
+        """Xử lý các yêu cầu từ peer khác."""
         while self.is_running:
             try:
                 peer_socket, peer_address = self.upload_socket.accept()
-                print(f"Đang xử lý yêu cầu tải từ {peer_address}")
-                threading.Thread(target=self.send_file_to_peer,
-                                 args=(peer_socket,)).start()
-            except Exception as e:
-                print(f"Lỗi trong quá trình xử lý yêu cầu từ peer: {e}")
-
-    def send_file_to_peer(self, peer_socket):
-        """Gửi file hoặc thông tin folder cho một peer yêu cầu."""
-        try:
-            request_data = peer_socket.recv(1024).decode()
-            request = json.loads(request_data)
-
-            if isinstance(request, dict):
+                request_data = peer_socket.recv(1024).decode()
+                request = json.loads(request_data)
                 request_type = request.get("type")
-                filename = request.get("filename")
 
-                # Xử lý yêu cầu lấy chunk của file
-                if request_type == "get_chunk":
-                    chunk_range = request.get("range")
-                    file_path = os.path.join(self.repo_folder, filename)
+                if request_type == "get_folder_structure":
+                    folder_name = request.get("folder_name")
+                    folder_path = os.path.join(self.repo_folder, folder_name)
 
-                    if os.path.exists(file_path):
-                        with open(file_path, "rb") as f:
-                            f.seek(chunk_range[0])
-                            chunk_size = chunk_range[1] - chunk_range[0]
-                            data = f.read(chunk_size)
+                    if not os.path.exists(folder_path) or not os.path.isdir(folder_path):
+                        response = {
+                            "status": "error",
+                            "message": f"Folder not found: {folder_name}"
+                        }
+                    else:
+                        structure = []
+                        for root, _, files in os.walk(folder_path):
+                            for file in files:
+                                full_path = os.path.join(root, file)
+                                rel_path = os.path.relpath(
+                                    full_path, folder_path)
+                                structure.append({
+                                    "path": rel_path,
+                                    "size": os.path.getsize(full_path)
+                                })
+                        response = {
+                            "status": "ok",
+                            "structure": structure
+                        }
+                    peer_socket.sendall(json.dumps(response).encode())
 
-                            import base64
-                            encoded_data = base64.b64encode(
-                                data).decode('utf-8')
+                elif request_type == "get_piece":
+                    filename = request.get("filename")
+                    offset = request.get("offset")
+                    length = request.get("length")
+
+                    # Kiểm tra các tham số
+                    if not all([filename, offset is not None, length is not None]):
+                        response = {
+                            "status": "error",
+                            "message": "Missing required parameters"
+                        }
+                    else:
+                        file_path = os.path.join(
+                            self.repo_folder, os.path.basename(filename))
+                        if os.path.exists(file_path):
+                            with open(file_path, "rb") as f:
+                                f.seek(offset)
+                                piece_data = f.read(length)
+                                response = {
+                                    "status": "ok",
+                                    "data": base64.b64encode(piece_data).decode()
+                                }
+                                print(
+                                    f"Sending piece data: {len(piece_data)} bytes")
+                        else:
                             response = {
-                                "status": "ok",
-                                "data": encoded_data,
-                                "encoding": "base64"
+                                "status": "error",
+                                "message": f"File not found: {filename}"
                             }
+
+                    peer_socket.sendall(json.dumps(response).encode())
+
+                elif request_type == "get_torrent_info":
+                    info_hash = request.get("info_hash")
+                    filename = request.get("filename")
+
+                    # Kiểm tra tham số
+                    if not all([info_hash, filename]):
+                        response = {
+                            "status": "error",
+                            "message": "Missing required parameters"
+                        }
+                        peer_socket.sendall(json.dumps(response).encode())
+                        continue
+
+                    # Xử lý đường dẫn file an toàn
+                    file_path = os.path.join(
+                        self.repo_folder, os.path.basename(filename))
+                    if os.path.exists(file_path):
+                        torrent = TorrentMetaInfo()
+                        tracker_url = f"http://{self.tracker_host}:{self.tracker_port}"
+                        torrent.create_torrent(file_path, tracker_url)
+
+                        response = {
+                            "status": "ok",
+                            "info": {
+                                "name": torrent.info["name"],
+                                "length": torrent.info["length"],
+                                "piece length": torrent.info["piece length"],
+                                "pieces": [p.hex() for p in torrent.info["pieces"]]
+                            }
+                        }
                     else:
                         response = {
                             "status": "error",
-                            "message": f"File not found: {file_path}"
+                            "message": f"File not found: {filename}"
                         }
 
-                    # Gửi response
-                    response_json = json.dumps(response)
-                    peer_socket.sendall(response_json.encode())
-                    return
+                    peer_socket.sendall(json.dumps(response).encode())
 
-                # Xử lý yêu cầu lấy kích thước file
                 elif request_type == "get_file_size":
-                    file_path = os.path.join(self.repo_folder, filename)
+                    filename = request.get("filename")
+
+                    # Kiểm tra tham số
+                    if not filename:
+                        response = {
+                            "status": "error",
+                            "message": "Missing filename"
+                        }
+                        peer_socket.sendall(json.dumps(response).encode())
+                        continue
+
+                    # Xử lý đường dẫn file an toàn
+                    file_path = os.path.join(
+                        self.repo_folder, os.path.basename(filename))
                     if os.path.exists(file_path):
                         response = {
                             "status": "ok",
@@ -491,39 +822,53 @@ class Client:
                     else:
                         response = {
                             "status": "error",
-                            "message": "File not found"
+                            "message": f"File not found: {filename}"
                         }
+
                     peer_socket.sendall(json.dumps(response).encode())
-                    return
 
-                # Xử lý yêu cầu lấy cấu trúc folder
-                elif request_type == "get_folder_structure":
-                    folder_name = request.get("folder_name")
-                    folder_path = os.path.join(self.repo_folder, folder_name)
+            except Exception as e:
+                print(f"Lỗi khi xử lý yêu cầu từ peer: {e}")
+                import traceback
+                traceback.print_exc()
+                try:
+                    response = {
+                        "status": "error",
+                        "message": str(e)
+                    }
+                    peer_socket.sendall(json.dumps(response).encode())
+                except:
+                    pass
+            finally:
+                peer_socket.close()
 
-                    if os.path.exists(folder_path) and os.path.isdir(folder_path):
-                        structure = []
-                        for root, _, files in os.walk(folder_path):
-                            for file in files:
-                                file_path = os.path.join(root, file)
-                                relative_path = os.path.relpath(
-                                    file_path, folder_path)
-                                structure.append({
-                                    "path": relative_path,
-                                    "size": os.path.getsize(file_path)
-                                })
+    def send_file_to_peer(self, peer_socket):
+        """Gửi file hoặc thông tin folder cho một peer yêu cầu."""
+        try:
+            request_data = peer_socket.recv(1024).decode()
+            request = json.loads(request_data)
+
+            if request.get("type") == "get_piece":
+                filename = request.get("filename")
+                offset = request.get("offset")
+                length = request.get("length")
+
+                file_path = os.path.join(self.repo_folder, filename)
+                if os.path.exists(file_path):
+                    with open(file_path, "rb") as f:
+                        f.seek(offset)
+                        piece_data = f.read(length)
                         response = {
                             "status": "ok",
-                            "structure": structure
+                            "data": base64.b64encode(piece_data).decode()
                         }
-                    else:
-                        response = {
-                            "status": "error",
-                            "message": "Folder not found"
-                        }
-                    peer_socket.sendall(json.dumps(response).encode())
-                    return
+                else:
+                    response = {
+                        "status": "error",
+                        "message": "File not found"
+                    }
 
+                peer_socket.sendall(json.dumps(response).encode())
         except Exception as e:
             print(f"Lỗi khi xử lý yêu cầu từ peer: {e}")
             response = {
@@ -652,7 +997,7 @@ class Client:
 
             print(f"Bắt đầu tải folder '{folder_name}'...")
 
-            # Kiểm tra folder đã tồn tại
+            # Kiểm tra folder đã tn tại
             dest_path = os.path.join(self.repo_folder, folder_name)
             if os.path.exists(dest_path):
                 print(f"Folder '{folder_name}' đã tồn tại.")
@@ -713,13 +1058,41 @@ class Client:
                 }
                 sock.sendall(json.dumps(request).encode())
 
-                response = json.loads(sock.recv(4096).decode())
-                if response.get("status") == "ok":
-                    return response.get("structure")
-                print(f"Lỗi: {response.get('message')}")
-                return None
+                # Nhận response với timeout
+                sock.settimeout(10)
+                response_data = b""
+                while True:
+                    try:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        response_data += chunk
+                    except socket.timeout:
+                        print("Timeout khi nhận response")
+                        break
+
+                if not response_data:
+                    print("Không nhận được response data")
+                    return None
+
+                try:
+                    response = json.loads(response_data.decode())
+                    if response.get("status") == "ok":
+                        structure = response.get("structure")
+                        print(f"Nhận được cấu trúc folder: {structure}")
+                        return structure
+                    else:
+                        print(f"Lỗi từ peer: {response.get('message')}")
+                        return None
+                except json.JSONDecodeError as e:
+                    print(f"Lỗi decode JSON: {e}")
+                    print(f"Response data nhận được: {response_data}")
+                    return None
+
         except Exception as e:
             print(f"Lỗi khi lấy cấu trúc folder: {e}")
+            import traceback
+            traceback.print_exc()
             return None
 
     def _show_download_status(self):
