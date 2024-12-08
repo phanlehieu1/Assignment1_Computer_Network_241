@@ -82,31 +82,47 @@ class Client:
                 print(f"Lỗi khi giải mã JSON: {response}")
                 return {}  # Trả về dictionary trống nếu JSON không hợp lệ
 
-    def upload(self, file_name):
-        """Đăng ký file với Tracker để chia sẻ."""
-        file_path = os.path.join(self.local_folder, file_name)
+    def upload(self, path, is_folder=False):
+        """Đăng ký file hoặc folder với Tracker để chia sẻ."""
+        full_path = os.path.join(self.local_folder, path)
+
+        if not os.path.exists(full_path):
+            print(f"'{path}' không tồn tại trong thư mục local.")
+            return
 
         # Tạo torrent metadata
         torrent = TorrentMetaInfo()
         tracker_url = f"http://{self.tracker_host}:{self.tracker_port}"
-        info_hash = torrent.create_torrent(file_path, tracker_url)
+        info_hash = torrent.create_torrent(full_path, tracker_url)
 
-        if not os.path.exists(file_path):
-            print(f"File '{file_name}' không tồn tại trong thư mục local.")
-            return
+        # Copy files to repo
+        dest_path = os.path.join(self.repo_folder, os.path.basename(path))
+        if is_folder:
+            self._copy_directory(full_path, dest_path)
+        else:
+            with open(full_path, "rb") as src, open(dest_path, "wb") as dst:
+                dst.write(src.read())
 
-        # Di chuyển file từ thư mục local sang repo để chia sẻ
-        with open(file_path, "rb") as src, open(os.path.join(self.repo_folder, file_name), "wb") as dst:
-            dst.write(src.read())
-
-        print("Hash của file:", info_hash)
+        print("Hash của torrent:", info_hash)
         response = self.send_request("started", info_hash)
         self.peers = response.get("peers", [])
-        print(f"File '{file_name}' đã được đăng ký để chia sẻ với các peer.")
+        print(f"'{path}' đã được đăng ký để chia sẻ với các peer.")
 
-        # Tạo và hiển thị magnet link
         magnet_link = torrent.get_magnet_link(tracker_url)
         print(f"Magnet link: {magnet_link}")
+
+    def _copy_directory(self, src, dst):
+        """Copy entire directory structure."""
+        if not os.path.exists(dst):
+            os.makedirs(dst)
+        for item in os.listdir(src):
+            s = os.path.join(src, item)
+            d = os.path.join(dst, item)
+            if os.path.isdir(s):
+                self._copy_directory(s, d)
+            else:
+                with open(s, "rb") as src_file, open(d, "wb") as dst_file:
+                    dst_file.write(src_file.read())
 
     def ask_file_size(self, filename: str, file_owner: dict) -> int:
         try:
@@ -158,7 +174,7 @@ class Client:
                     }
                     self.downloaded_files[filename].append(chunk_info)
                     print(
-                        f"Đã nhận chunk t�� {file_owner['peer_id']} thành công")
+                        f"Đã nhận chunk từ {file_owner['peer_id']} thành công")
                 else:
                     print(
                         f"Lỗi khi tải từ {file_owner['peer_id']}: {response.get('message', 'Unknown error')}")
@@ -218,61 +234,92 @@ class Client:
         for t in neighboring_peers_threads:
             t.join()
 
-    def download(self, magnet_link=None, file_name=None):
-        """Tải file từ magnet link hoặc tên file."""
-        if not magnet_link and not file_name:
-            raise ValueError("Phải cung cấp magnet link hoặc tên file")
+    def download(self, magnet_link=None, path=None):
+        """Download file hoặc folder từ magnet link."""
+        if not magnet_link and not path:
+            raise ValueError("Phải cung cấp magnet link hoặc đường dẫn")
 
-        info_hash = None
-        if magnet_link:
-            try:
-                # Parse magnet link để lấy info_hash và tên file
-                magnet_info = TorrentMetaInfo.parse_magnet_link(magnet_link)
-                info_hash = magnet_info["info_hash"]
-                file_name = magnet_info["name"]  # Lấy tên file từ magnet link
-            except ValueError as e:
-                print(f"Lỗi magnet link: {e}")
-                return
-        else:
-            # Tính info_hash từ tên file (cách cũ)
-            info_hash = self.calculate_info_hash(file_name)
+        # Parse magnet link
+        magnet_info = TorrentMetaInfo.parse_magnet_link(magnet_link)
+        info_hash = magnet_info["info_hash"]
+        name = magnet_info["name"]
 
-        # Kiểm tra file đã tồn tại
-        if file_name:
-            file_path = os.path.join(self.repo_folder, file_name)
-            if os.path.exists(file_path):
-                print(f"File '{file_name}' đã có sẵn trong thư mục của bạn.")
-                return
-
-        # Gửi yêu cầu tới Tracker để lấy danh sách peer có file
+        # Get peer list
         response = self.send_request("get_peers", info_hash)
         self.peers = response.get("peers", [])
 
         if not self.peers:
-            print("Không có peer nào có file này.")
+            print("Không có peer nào có file/folder này.")
             return
 
-        # Nếu có peer, tiến hành tải file
-        self.split_file_owners(file_owners=self.peers, filename=file_name)
+        # Get torrent info from first peer
+        torrent_info = self._get_torrent_info(self.peers[0], info_hash)
+        print(torrent_info)
+        if not torrent_info:
+            print("Không thể lấy thông tin torrent")
+            return
+
+        # Create destination folder
+        dest_path = os.path.join(self.repo_folder, name)
+        if len(torrent_info["files"]) > 0:  # Is folder
+            os.makedirs(dest_path, exist_ok=True)
+
+            # Download each file
+            for file_info in torrent_info["files"]:
+                file_path = os.path.join(dest_path, *file_info["path"])
+                os.makedirs(os.path.dirname(file_path), exist_ok=True)
+                self._download_file(
+                    file_info["path"], file_info["length"], self.peers)
+        else:  # Single file
+            self._download_file(name, torrent_info["length"], self.peers)
+
+        self.send_request("completed", info_hash)
+        print(f"Tải thành công '{name}' và lưu vào thư mục của bạn.")
+
+    def _get_torrent_info(self, peer, info_hash):
+        """Get torrent metadata from peer."""
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.connect((peer['ip'], peer['port']))
+                request = {
+                    "type": "get_torrent_info",
+                    "info_hash": info_hash
+                }
+                sock.sendall(json.dumps(request).encode())
+                response = json.loads(sock.recv(4096).decode())
+                print("Response:", response)
+                return response.get("info")
+        except Exception as e:
+            print(f"Lỗi khi lấy thông tin torrent: {e}")
+            return None
+
+    def _download_file(self, file_path, file_size, peers):
+        """Download single file from peers."""
+        # Chia file thành các chunks và tải về
+        self.split_file_owners(peers, file_path)
 
         # Ghép file từ các chunks đã tải
-        if self.downloaded_files.get(file_name):
-            # Sắp xếp các chunk theo range để ghép đúng thứ tự
-            sorted_chunks = sorted(self.downloaded_files[file_name],
+        if self.downloaded_files.get(file_path):
+            # Sắp x���p các chunk theo range để ghép đúng thứ tự
+            sorted_chunks = sorted(self.downloaded_files[file_path],
                                    key=lambda x: x['range'][0])
 
             # Tạo file đích trong thư mục repo
-            output_path = os.path.join(self.repo_folder, file_name)
+            output_path = os.path.join(
+                self.repo_folder, os.path.basename(file_path))
+
+            # Đảm bảo thư mục cha tồn tại
+            os.makedirs(os.path.dirname(output_path), exist_ok=True)
+
+            # Ghi file
             with open(output_path, 'wb') as f:
                 for chunk in sorted_chunks:
+                    # Dữ liệu đã là bytes, không cần chuyển đổi nữa
                     f.write(chunk['data'])
 
-            # Đăng ký trạng thái hoàn tất tải với Tracker
-            self.send_request("completed", info_hash)
-            print(
-                f"Tải thành công file '{file_name}' và lưu vào thư mục của bạn.")
+            print(f"Đã lưu file '{file_path}' vào {output_path}")
         else:
-            print(f"Không thể tải file '{file_name}'")
+            print(f"Không thể tải file '{file_path}'")
 
     def download_from_peer(self, peer, file_name):
         """Kết nối và tải file từ một peer cụ thể."""
@@ -313,7 +360,7 @@ class Client:
                 threading.Thread(target=self.send_file_to_peer,
                                  args=(peer_socket,)).start()
             except Exception as e:
-                print(f"Lỗi trong quá trình xử lý yêu c��u từ peer: {e}")
+                print(f"Lỗi trong quá trình xử lý yêu cầu từ peer: {e}")
 
     def send_file_to_peer(self, peer_socket):
         """Gửi file cho một peer yêu cầu."""
@@ -324,8 +371,43 @@ class Client:
 
             if isinstance(request, dict):
                 request_type = request.get("type")
-                file_name = request.get("filename")
 
+                if request_type == "get_torrent_info":
+                    # Xử lý yêu cầu lấy thông tin torrent
+                    info_hash = request.get("info_hash")
+                    print(
+                        f"Nhận yêu cầu get_torrent_info với info_hash: {info_hash}")
+
+                    torrent = TorrentMetaInfo()
+
+                    # Liệt kê tất cả các file trong repo
+                    print("Các file trong repo:")
+                    for item in os.listdir(self.repo_folder):
+                        item_path = os.path.join(self.repo_folder, item)
+                        tracker_url = f"http://{self.tracker_host}:{self.tracker_port}"
+                        test_hash = torrent.create_torrent(
+                            item_path, tracker_url)
+                        print(f"- {item}: {test_hash}")
+
+                        if test_hash == info_hash:
+                            print(f"Tìm thấy file khớp: {item}")
+                            response = {
+                                "status": "ok",
+                                "info": torrent.info
+                            }
+                            peer_socket.sendall(json.dumps(response).encode())
+                            return
+
+                    print(f"Không tìm thấy file với info_hash: {info_hash}")
+                    response = {
+                        "status": "error",
+                        "message": "File not found"
+                    }
+                    peer_socket.sendall(json.dumps(response).encode())
+                    return
+
+                # Xử lý các request khác như cũ
+                file_name = request.get("filename")
                 if not file_name:  # Kiểm tra tên file
                     raise ValueError("Invalid filename")
 
@@ -403,12 +485,10 @@ class Client:
 
     def cmd_interface(self):
         """Giao diện dòng lệnh cho client."""
-        # Tạo thread keepalive
         keepalive_thread = threading.Thread(
             target=self.send_keepalive, daemon=True)
         keepalive_thread.start()
 
-        # Tạo thread lắng nghe yêu cầu tải file từ các peer
         listen_thread = threading.Thread(
             target=self.handle_peer_requests, daemon=True)
         listen_thread.start()
@@ -416,30 +496,32 @@ class Client:
         while True:
             print("\nChọn hành động:")
             print("1. Upload file")
-            print("2. Download file")
-            print("3. Stop sharing")
-            print("4. Thoát")
-            choice = input("Nhập lựa chọn của bạn (1-4): ")
+            print("2. Upload folder")
+            print("3. Download file/folder")
+            print("4. Stop sharing")
+            print("5. Thoát")
+            choice = input("Nhập lựa chọn của bạn (1-5): ")
 
             if choice == "1":
                 file_name = input("Nhập tên file cần upload: ")
-                self.upload(file_name)
+                self.upload(file_name, is_folder=False)
             elif choice == "2":
+                folder_name = input("Nhập tên folder cần upload: ")
+                self.upload(folder_name, is_folder=True)
+            elif choice == "3":
                 magnet = input("Nhập magnet link cần download: ")
                 self.download(magnet)
-                # self.stop(file_name)  # Add self.stop here
-            elif choice == "3":
-                file_name = input("Nhập tên file cần dừng chia sẻ: ")
-                self.stop(file_name)
             elif choice == "4":
+                name = input("Nhập tên file/folder cần dừng chia sẻ: ")
+                self.stop(name)
+            elif choice == "5":
                 print("Đang thoát...")
                 self.is_running = False
-                self.stop(file_name)
                 break
             else:
                 print("Lựa chọn không hợp lệ. Vui lòng chọn lại.")
 
 
 if __name__ == "__main__":
-    client = Client(peer_id="peer3", port=6003, client_folder="client3")
+    client = Client(peer_id="peer1", port=6001, client_folder="client1")
     client.cmd_interface()

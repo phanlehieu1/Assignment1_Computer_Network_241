@@ -14,7 +14,9 @@ class TorrentMetaInfo:
             "piece length": self.PIECE_LENGTH,
             "pieces": [],       # Danh sách SHA1 hash của từng piece
             "name": "",        # Tên của torrent
-            "files": []        # Thông tin về các file trong torrent
+            "files": [],        # Thông tin về các file trong torrent
+            "is_folder": False,  # Thêm trường đánh dấu folder
+            "total_size": 0    # Thêm trường kích thước tổng
         }
 
     def create_torrent(self, file_path, tracker_url):
@@ -43,6 +45,8 @@ class TorrentMetaInfo:
     def _create_multi_file_torrent(self, folder_path):
         """Create torrent for a folder."""
         self.info["name"] = os.path.basename(folder_path)
+        self.info["is_folder"] = True  # Đánh dấu là folder
+        total_size = 0
 
         # Walk through the directory
         all_files_data = b""
@@ -51,6 +55,7 @@ class TorrentMetaInfo:
                 file_path = os.path.join(root, file_name)
                 relative_path = os.path.relpath(file_path, folder_path)
                 file_size = os.path.getsize(file_path)
+                total_size += file_size
 
                 # Add file info
                 self.info["files"].append({
@@ -62,6 +67,8 @@ class TorrentMetaInfo:
                 with open(file_path, "rb") as f:
                     file_data = f.read()
                     all_files_data += file_data
+
+        self.info["total_size"] = total_size  # Lưu kích thước tổng
 
         # Calculate pieces
         for i in range(0, len(all_files_data), self.PIECE_LENGTH):
@@ -79,7 +86,10 @@ class TorrentMetaInfo:
     def get_magnet_link(self, tracker_url):
         """Tạo magnet link."""
         info_hash = self.get_info_hash()
-        return f"magnet:?xt=urn:btih:{info_hash}&tr={tracker_url}&dn={self.info['name']}"
+        magnet = f"magnet:?xt=urn:btih:{info_hash}&tr={tracker_url}&dn={self.info['name']}"
+        if self.info["is_folder"]:
+            magnet += "&is_folder=1"  # Thêm thông tin folder vào magnet link
+        return magnet
 
     @staticmethod
     def parse_magnet_link(magnet_link: str) -> dict:
@@ -88,17 +98,18 @@ class TorrentMetaInfo:
             raise ValueError("Invalid magnet link format")
 
         params = {}
-        # Tách các tham số từ magnet link
         parts = magnet_link[8:].split("&")
         for part in parts:
             if "=" in part:
                 key, value = part.split("=", 1)
                 if key == "xt" and value.startswith("urn:btih:"):
-                    params["info_hash"] = value[9:]  # Bỏ "urn:btih:"
+                    params["info_hash"] = value[9:]
                 elif key == "tr":
                     params["tracker_url"] = value
-                elif key == "dn":  # Thêm parse tên file
+                elif key == "dn":
                     params["name"] = value
+                elif key == "is_folder":  # Parse thông tin folder
+                    params["is_folder"] = True
 
         if "info_hash" not in params:
             raise ValueError("Missing info_hash in magnet link")
