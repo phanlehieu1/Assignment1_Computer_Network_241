@@ -149,6 +149,7 @@ class Client:
             return -1
 
     def receive_chunk(self, filename: str, range: tuple, file_owner: dict):
+        """Nhận một phần của file từ peer."""
         try:
             print(
                 f"\nĐang tải chunk từ {file_owner['peer_id']} (range: {range[0]}-{range[1]})")
@@ -160,16 +161,21 @@ class Client:
                 }
                 sock.sendall(json.dumps(request).encode())
 
-                data = sock.recv(1024)
+                data = sock.recv(1024 * 1024)  # Tăng buffer size
                 response = json.loads(data.decode())
 
                 if response.get("status") == "ok":
-                    binary_data = bytes.fromhex(response["data"])
+                    # Kiểm tra kiểu encoding và decode dữ liệu tương ứng
+                    if response.get("encoding") == "base64":
+                        import base64
+                        binary_data = base64.b64decode(response["data"])
+                    else:
+                        binary_data = bytes.fromhex(response["data"])
+
                     chunk_info = {
                         "idx": response["idx"],
                         "data": binary_data,
                         "range": range,
-                        # Thêm thông tin peer
                         "from_peer": file_owner['peer_id']
                     }
                     self.downloaded_files[filename].append(chunk_info)
@@ -385,13 +391,12 @@ class Client:
             request = json.loads(request_data)
 
             if isinstance(request, dict):
-                request_type = request.get("type")
                 file_name = request.get("filename")
-
                 if not file_name:  # Kiểm tra tên file
                     raise ValueError("Invalid filename")
 
                 file_path = os.path.join(self.repo_folder, file_name)
+                request_type = request.get("type")
 
                 if request_type == "get_size":
                     # Xử lý yêu cầu lấy kích thước file
@@ -413,17 +418,30 @@ class Client:
                 chunk_range = request.get("range")
                 if chunk_range:
                     if os.path.exists(file_path):
-                        with open(file_path, "rb") as f:
-                            f.seek(chunk_range[0])
-                            chunk_size = chunk_range[1] - chunk_range[0]
-                            data = f.read(chunk_size)
-                            chunk_data = {
-                                "status": "ok",
-                                "idx": -1,
-                                "data": data.hex()
+                        try:
+                            with open(file_path, "rb") as f:
+                                f.seek(chunk_range[0])
+                                chunk_size = chunk_range[1] - chunk_range[0]
+                                data = f.read(chunk_size)
+                                # Chuyển bytes thành base64 string để truyền qua JSON
+                                import base64
+                                encoded_data = base64.b64encode(
+                                    data).decode('utf-8')
+                                chunk_data = {
+                                    "status": "ok",
+                                    "idx": -1,
+                                    "data": encoded_data,
+                                    "encoding": "base64"  # Đánh dấu kiểu encoding
+                                }
+                                peer_socket.sendall(
+                                    json.dumps(chunk_data).encode())
+                        except Exception as e:
+                            print(f"Lỗi khi đọc file: {e}")
+                            response = {
+                                "status": "error",
+                                "message": str(e)
                             }
-                            peer_socket.sendall(
-                                json.dumps(chunk_data).encode())
+                            peer_socket.sendall(json.dumps(response).encode())
                     else:
                         response = {
                             "status": "error",

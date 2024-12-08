@@ -125,26 +125,31 @@ class Client:
                     dst_file.write(src_file.read())
 
     def ask_file_size(self, filename: str, file_owner: dict) -> int:
-        """Lấy kích thước file từ peer."""
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
                 sock.connect((file_owner['ip'], file_owner['port']))
+                # Gửi request dạng JSON
                 request = {
                     "type": "get_size",
                     "filename": filename
                 }
                 sock.sendall(json.dumps(request).encode())
-                response = json.loads(sock.recv(1024).decode())
+
+                data = sock.recv(1024)
+                response = json.loads(data.decode())
 
                 if response.get("status") == "ok":
-                    return response.get("size", 0)
-                print(f"Lỗi khi lấy kích thước: {response.get('message')}")
-                return -1
+                    return response.get("size", -1)
+                else:
+                    print(f"Lỗi: {response.get('message', 'Unknown error')}")
+                    return -1
         except Exception as e:
-            print(f"Lỗi khi kết nối với peer: {e}")
+            print(
+                f"Lỗi khi hỏi kích thước tệp từ {file_owner['peer_id']}: {e}")
             return -1
 
     def receive_chunk(self, filename: str, range: tuple, file_owner: dict):
+        """Nhận một phần của file từ peer."""
         try:
             print(
                 f"\nĐang tải chunk từ {file_owner['peer_id']} (range: {range[0]}-{range[1]})")
@@ -156,16 +161,21 @@ class Client:
                 }
                 sock.sendall(json.dumps(request).encode())
 
-                data = sock.recv(1024)
+                data = sock.recv(1024 * 1024)  # Tăng buffer size
                 response = json.loads(data.decode())
 
                 if response.get("status") == "ok":
-                    binary_data = bytes.fromhex(response["data"])
+                    # Kiểm tra kiểu encoding và decode dữ liệu tương ứng
+                    if response.get("encoding") == "base64":
+                        import base64
+                        binary_data = base64.b64decode(response["data"])
+                    else:
+                        binary_data = bytes.fromhex(response["data"])
+
                     chunk_info = {
                         "idx": response["idx"],
                         "data": binary_data,
                         "range": range,
-                        # Thêm thông tin peer
                         "from_peer": file_owner['peer_id']
                     }
                     self.downloaded_files[filename].append(chunk_info)
@@ -192,53 +202,43 @@ class Client:
 
     def split_file_owners(self, file_owners: list, filename: str):
         """Chia danh sách peers để tải file."""
-        try:
-            # Lọc ra các peer khác, không bao gồm chính mình
-            owners = [
-                owner for owner in file_owners if owner['peer_id'] != self.peer_id]
+        # Lọc ra các peer khác, không bao gồm chính mình
+        owners = [owner for owner in file_owners if owner['peer_id']
+                  != self.peer_id]
 
-            if len(owners) == 0:
-                print(f"Không ai có {filename}")
-                return
+        if len(owners) == 0:
+            print(f"Không ai có {filename}")
+            return
 
-            # Chỉ sử dụng tối đa 5 peers
-            to_be_used_owners = owners[:5]
-            print(
-                f"Sẽ tải từ {len(to_be_used_owners)} peers: {[owner['peer_id'] for owner in to_be_used_owners]}")
+        # Chỉ sử dụng tối đa 5 peers
+        to_be_used_owners = owners[:5]
+        print(
+            f"Sẽ tải từ {len(to_be_used_owners)} peers: {[owner['peer_id'] for owner in to_be_used_owners]}")
 
-            # Lấy kích thước file từ peer đầu tiên
-            file_size = self.ask_file_size(
-                filename=filename, file_owner=to_be_used_owners[0])
+        # Lấy kích thước file từ peer đầu tiên
+        file_size = self.ask_file_size(
+            filename=filename, file_owner=to_be_used_owners[0])
 
-            if file_size == -1:
-                print("Không thể lấy kích thước file")
-                return
+        if file_size == -1:
+            print("Không thể lấy kích thước file")
+            return
 
-            if file_size == 0:
-                print("File rỗng")
-                return
+        step = file_size / len(to_be_used_owners)
+        chunks_ranges = [(round(step*i), round(step*(i+1)))
+                         for i in range(len(to_be_used_owners))]
 
-            step = file_size / len(to_be_used_owners)
-            chunks_ranges = [(round(step*i), round(step*(i+1)))
-                             for i in range(len(to_be_used_owners))]
+        self.downloaded_files[filename] = []
+        neighboring_peers_threads = []
 
-            self.downloaded_files[filename] = []
-            neighboring_peers_threads = []
+        for idx, owner in enumerate(to_be_used_owners):
+            t = threading.Thread(target=self.receive_chunk,
+                                 args=(filename, chunks_ranges[idx], owner))
+            t.daemon = True
+            t.start()
+            neighboring_peers_threads.append(t)
 
-            for idx, owner in enumerate(to_be_used_owners):
-                t = threading.Thread(
-                    target=self.receive_chunk,
-                    args=(filename, chunks_ranges[idx], owner)
-                )
-                t.daemon = True
-                t.start()
-                neighboring_peers_threads.append(t)
-
-            for t in neighboring_peers_threads:
-                t.join()
-
-        except Exception as e:
-            print(f"Lỗi khi chia file owners: {e}")
+        for t in neighboring_peers_threads:
+            t.join()
 
     def download(self, magnet_link=None, file_name=None):
         """Tải file từ magnet link hoặc tên file."""
@@ -316,44 +316,31 @@ class Client:
 
     def _download_file(self, file_path, file_size, peers):
         """Download single file from peers."""
-        try:
-            # Chia file thành các chunks và tải về
-            self.split_file_owners(peers, os.path.basename(file_path))
+        # Chia file thành các chunks và tải về
+        self.split_file_owners(peers, file_path)
 
-            # Ghép file từ các chunks đã tải
-            if self.downloaded_files.get(os.path.basename(file_path)):
-                # Sắp xếp các chunk theo range để ghép đúng thứ tự
-                sorted_chunks = sorted(
-                    self.downloaded_files[os.path.basename(file_path)],
-                    key=lambda x: x['range'][0]
-                )
+        # Ghép file từ các chunks đã tải
+        if self.downloaded_files.get(file_path):
+            # Sắp xếp các chunk theo range để ghép đúng thứ tự
+            sorted_chunks = sorted(self.downloaded_files[file_path],
+                                   key=lambda x: x['range'][0])
 
-                # Tạo file đích trong thư mục repo
-                output_path = os.path.join(
-                    self.repo_folder, os.path.basename(file_path))
+            # Tạo file đích trong thư mục repo
+            output_path = os.path.join(
+                self.repo_folder, os.path.basename(file_path))
 
-                # Đảm bảo thư mục cha tồn tại
-                os.makedirs(os.path.dirname(output_path), exist_ok=True)
+            # Đảm bảo thư mục cha tồn tại
+            os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
-                try:
-                    # Ghi file với mode 'wb' để tạo mới hoặc ghi đè
-                    with open(output_path, 'wb') as f:
-                        for chunk in sorted_chunks:
-                            f.write(chunk['data'])
-                    print(f"Đã lưu file '{file_path}' vào {output_path}")
-                    return True
-                except PermissionError as e:
-                    print(f"Lỗi quyền truy cập khi ghi file: {e}")
-                    return False
-                except Exception as e:
-                    print(f"Lỗi khi ghi file: {e}")
-                    return False
-            else:
-                print(f"Không thể tải file '{file_path}'")
-                return False
-        except Exception as e:
-            print(f"Lỗi trong quá trình tải file: {e}")
-            return False
+            # Ghi file
+            with open(output_path, 'wb') as f:
+                for chunk in sorted_chunks:
+                    # Dữ liệu đã là bytes, không cần chuyển đổi nữa
+                    f.write(chunk['data'])
+
+            print(f"Đã lưu file '{file_path}' vào {output_path}")
+        else:
+            print(f"Không thể tải file '{file_path}'")
 
     def download_from_peer(self, peer, file_name):
         """Kết nối và tải file từ một peer cụ thể."""
@@ -404,13 +391,12 @@ class Client:
             request = json.loads(request_data)
 
             if isinstance(request, dict):
-                request_type = request.get("type")
                 file_name = request.get("filename")
-
                 if not file_name:  # Kiểm tra tên file
                     raise ValueError("Invalid filename")
 
                 file_path = os.path.join(self.repo_folder, file_name)
+                request_type = request.get("type")
 
                 if request_type == "get_size":
                     # Xử lý yêu cầu lấy kích thước file
@@ -432,17 +418,30 @@ class Client:
                 chunk_range = request.get("range")
                 if chunk_range:
                     if os.path.exists(file_path):
-                        with open(file_path, "rb") as f:
-                            f.seek(chunk_range[0])
-                            chunk_size = chunk_range[1] - chunk_range[0]
-                            data = f.read(chunk_size)
-                            chunk_data = {
-                                "status": "ok",
-                                "idx": -1,
-                                "data": data.hex()
+                        try:
+                            with open(file_path, "rb") as f:
+                                f.seek(chunk_range[0])
+                                chunk_size = chunk_range[1] - chunk_range[0]
+                                data = f.read(chunk_size)
+                                # Chuyển bytes thành base64 string để truyền qua JSON
+                                import base64
+                                encoded_data = base64.b64encode(
+                                    data).decode('utf-8')
+                                chunk_data = {
+                                    "status": "ok",
+                                    "idx": -1,
+                                    "data": encoded_data,
+                                    "encoding": "base64"  # Đánh dấu kiểu encoding
+                                }
+                                peer_socket.sendall(
+                                    json.dumps(chunk_data).encode())
+                        except Exception as e:
+                            print(f"Lỗi khi đọc file: {e}")
+                            response = {
+                                "status": "error",
+                                "message": str(e)
                             }
-                            peer_socket.sendall(
-                                json.dumps(chunk_data).encode())
+                            peer_socket.sendall(json.dumps(response).encode())
                     else:
                         response = {
                             "status": "error",
