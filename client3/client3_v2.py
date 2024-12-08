@@ -50,6 +50,8 @@ class Client:
         print(
             f"{self.peer_id} đã kết nối keepalive với Tracker tại cổng {self.tracker_port}.")
 
+        self.download_threads = {}  # Thêm dict để theo dõi các thread download
+
     def calculate_info_hash(self, file_name):
         """Tính mã hash cho tên file dùng hàm SHA-1."""
         return hashlib.sha1(file_name.encode()).hexdigest()
@@ -275,21 +277,37 @@ class Client:
             if is_folder:
                 return self.download_folder(magnet_link)
 
-            # Tiếp tục với logic tải file đơn
-            print(f"Sẽ tải file '{file_name}'...")
+            # Tạo thread mới cho việc tải file
+            download_thread = Thread(
+                target=self._download_single_file,
+                args=(file_name, info_hash),
+                daemon=True
+            )
+            self.download_threads[file_name] = download_thread
+            download_thread.start()
+            return True
+
+        except Exception as e:
+            print(f"Lỗi khi tải file: {e}")
+            return False
+
+    def _download_single_file(self, file_name, info_hash):
+        """Hàm mới để xử lý tải một file đơn trong thread riêng."""
+        try:
+            print(f"Bắt đầu tải file '{file_name}'...")
 
             # Kiểm tra file đã tồn tại
             file_path = os.path.join(self.repo_folder, file_name)
             if os.path.exists(file_path):
                 print(f"File '{file_name}' đã có sẵn trong thư mục của bạn.")
-                return True
+                return
 
             # Lấy danh sách peers
             response = self.send_request("get_peers", info_hash)
             peers = response.get("peers", [])
             if not peers:
                 print("Không có peer nào có file này.")
-                return False
+                return
 
             print(
                 f"Sẽ tải từ {len(peers)} peers: {[p['peer_id'] for p in peers]}")
@@ -298,20 +316,21 @@ class Client:
             file_size = self.ask_file_size(file_name, peers[0])
             if file_size == -1:
                 print("Không thể lấy kích thước file")
-                return False
+                return
 
             # Tải file
             if self._download_file(file_name, file_size, peers):
                 print(f"Tải thành công file '{file_name}'")
                 self.send_request("completed", info_hash)
-                return True
             else:
                 print(f"Không thể tải file '{file_name}'")
-                return False
 
         except Exception as e:
-            print(f"Lỗi khi tải file: {e}")
-            return False
+            print(f"Lỗi khi tải file {file_name}: {e}")
+        finally:
+            # Xóa thread khỏi dict khi hoàn thành
+            if file_name in self.download_threads:
+                del self.download_threads[file_name]
 
     def _get_torrent_info(self, peer, info_hash):
         """Get torrent metadata from peer."""
@@ -407,7 +426,7 @@ class Client:
 
             return True
         except Exception as e:
-            print(f"Lỗi khi tải từ peer {peer['peer_id']}: {e}")
+            print(f"Lỗi khi t���i từ peer {peer['peer_id']}: {e}")
             return False
 
     def handle_peer_requests(self):
@@ -553,8 +572,9 @@ class Client:
             print("2. Upload folder")
             print("3. Download file/folder")
             print("4. Stop sharing")
-            print("5. Thoát")
-            choice = input("Nhập lựa chọn của bạn (1-5): ")
+            print("5. Xem trạng thái tải")  # Thêm option mới
+            print("6. Thoát")
+            choice = input("Nhập lựa chọn của bạn (1-6): ")
 
             if choice == "1":
                 file_name = input("Nhập tên file cần upload: ")
@@ -572,6 +592,8 @@ class Client:
                 name = input("Nhập tên file/folder cần dừng chia sẻ: ")
                 self.stop(name)
             elif choice == "5":
+                self._show_download_status()  # Thêm phương thức mới
+            elif choice == "6":
                 print("Đang thoát...")
                 self.is_running = False
                 break
@@ -699,6 +721,16 @@ class Client:
         except Exception as e:
             print(f"Lỗi khi lấy cấu trúc folder: {e}")
             return None
+
+    def _show_download_status(self):
+        """Hiển thị trạng thái của các file đang tải."""
+        if not self.download_threads:
+            print("Không có file nào đang được tải.")
+            return
+
+        print("\nCác file đang tải:")
+        for file_name in self.download_threads:
+            print(f"- {file_name}")
 
 
 if __name__ == "__main__":
