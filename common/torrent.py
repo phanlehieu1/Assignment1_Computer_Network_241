@@ -40,6 +40,37 @@ class TorrentMetaInfo:
 
         return self.get_info_hash()
 
+    def _create_multi_file_torrent(self, folder_path):
+        """Create torrent for a folder."""
+        self.info["name"] = os.path.basename(folder_path)
+
+        # Walk through the directory
+        all_files_data = b""
+        for root, _, files in os.walk(folder_path):
+            for file_name in files:
+                file_path = os.path.join(root, file_name)
+                relative_path = os.path.relpath(file_path, folder_path)
+                file_size = os.path.getsize(file_path)
+
+                # Add file info
+                self.info["files"].append({
+                    "path": relative_path.split(os.sep),
+                    "length": file_size
+                })
+
+                # Read file data
+                with open(file_path, "rb") as f:
+                    file_data = f.read()
+                    all_files_data += file_data
+
+        # Calculate pieces
+        for i in range(0, len(all_files_data), self.PIECE_LENGTH):
+            piece = all_files_data[i:i + self.PIECE_LENGTH]
+            piece_hash = hashlib.sha1(piece).digest()
+            self.info["pieces"].append(piece_hash)
+
+        return self.get_info_hash()
+
     def get_info_hash(self):
         """Tính toán info_hash của torrent."""
         info_encoded = bencode(self.info)
