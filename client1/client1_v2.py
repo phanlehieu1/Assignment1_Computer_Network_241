@@ -505,10 +505,13 @@ class Client:
                 self.upload(file_name, is_folder=False)
             elif choice == "2":
                 folder_name = input("Nhập tên folder cần upload: ")
-                self.upload(folder_name, is_folder=True)
+                self.upload_folder(folder_name)
             elif choice == "3":
                 magnet = input("Nhập magnet link cần download: ")
-                self.download(magnet)
+                if "is_folder=1" in magnet:
+                    self.download_folder(magnet)
+                else:
+                    self.download(magnet)
             elif choice == "4":
                 name = input("Nhập tên file/folder cần dừng chia sẻ: ")
                 self.stop(name)
@@ -530,6 +533,141 @@ class Client:
                 if test_hash == info_hash:
                     return filename
         return None
+
+    def upload_folder(self, folder_name):
+        """Upload một folder để chia sẻ."""
+        try:
+            full_path = os.path.join(self.local_folder, folder_name)
+            if not os.path.exists(full_path) or not os.path.isdir(full_path):
+                print(f"'{folder_name}' không tồn tại hoặc không phải là folder.")
+                return
+
+            # Tạo torrent metadata cho folder
+            torrent = TorrentMetaInfo()
+            tracker_url = f"http://{self.tracker_host}:{self.tracker_port}"
+            info_hash = torrent.create_torrent(full_path, tracker_url)
+
+            # Copy folder vào repo
+            dest_path = os.path.join(self.repo_folder, folder_name)
+            self._copy_directory(full_path, dest_path)
+
+            print("Hash của torrent:", info_hash)
+            response = self.send_request("started", info_hash)
+            self.peers = response.get("peers", [])
+            print(f"'{folder_name}' đã được đăng ký để chia sẻ.")
+
+            magnet_link = torrent.get_magnet_link(tracker_url)
+            print(f"Magnet link: {magnet_link}")
+            return magnet_link
+
+        except Exception as e:
+            print(f"Lỗi khi upload folder: {e}")
+            return None
+
+    def download_folder(self, magnet_link):
+        """Download một folder từ magnet link."""
+        try:
+            # Parse magnet link
+            magnet_info = TorrentMetaInfo.parse_magnet_link(magnet_link)
+            info_hash = magnet_info["info_hash"]
+            folder_name = magnet_info["name"]
+
+            # Kiểm tra folder đã tồn tại
+            dest_path = os.path.join(self.repo_folder, folder_name)
+            if os.path.exists(dest_path):
+                print(f"Folder '{folder_name}' đã tồn tại.")
+                return False
+
+            # Lấy danh sách peer từ tracker
+            response = self.send_request("get_peers", info_hash)
+            peers = response.get("peers", [])
+            if not peers:
+                print("Không có peer nào có folder này.")
+                return False
+
+            # Lấy cấu trúc folder từ peer đầu tiên
+            folder_structure = self._get_folder_structure(
+                peers[0], folder_name)
+            if not folder_structure:
+                print("Không thể lấy cấu trúc folder.")
+                return False
+
+            # Tạo folder đích
+            os.makedirs(dest_path, exist_ok=True)
+
+            # Tải từng file trong folder
+            success = True
+            for file_info in folder_structure:
+                relative_path = file_info["path"]
+                file_size = file_info["size"]
+
+                # Tạo thư mục con nếu cần
+                full_path = os.path.join(dest_path, relative_path)
+                os.makedirs(os.path.dirname(full_path), exist_ok=True)
+
+                print(f"\nĐang tải {relative_path}...")
+                if not self._download_file(relative_path, file_size, peers):
+                    print(f"Lỗi khi tải {relative_path}")
+                    success = False
+                    break
+
+            if success:
+                print(f"\nĐã tải xong folder '{folder_name}'")
+                self.send_request("completed", info_hash)
+                return True
+            return False
+
+        except Exception as e:
+            print(f"Lỗi khi download folder: {e}")
+            return False
+
+    def _get_folder_structure(self, peer, folder_name):
+        """Lấy cấu trúc folder từ peer."""
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.connect((peer['ip'], peer['port']))
+                request = {
+                    "type": "get_folder_structure",
+                    "folder_name": folder_name
+                }
+                sock.sendall(json.dumps(request).encode())
+
+                response = json.loads(sock.recv(4096).decode())
+                if response.get("status") == "ok":
+                    return response.get("structure")
+                print(f"Lỗi: {response.get('message')}")
+                return None
+        except Exception as e:
+            print(f"Lỗi khi lấy cấu trúc folder: {e}")
+            return None
+
+    def _download_file(self, relative_path, file_size, peers):
+        """Download một file trong folder."""
+        try:
+            self.downloaded_files[relative_path] = []
+            self.split_file_owners(peers, relative_path, file_size)
+
+            if self.downloaded_files.get(relative_path):
+                sorted_chunks = sorted(
+                    self.downloaded_files[relative_path],
+                    key=lambda x: x['range'][0]
+                )
+
+                # Ghép file từ các chunks
+                output_path = os.path.join(self.repo_folder, relative_path)
+                with open(output_path, 'wb') as f:
+                    for chunk in sorted_chunks:
+                        if chunk.get('encoding') == 'base64':
+                            import base64
+                            data = base64.b64decode(chunk['data'])
+                        else:
+                            data = chunk['data']
+                        f.write(data)
+                return True
+            return False
+        except Exception as e:
+            print(f"Lỗi khi tải file {relative_path}: {e}")
+            return False
 
 
 if __name__ == "__main__":
