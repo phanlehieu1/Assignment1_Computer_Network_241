@@ -48,7 +48,7 @@ class TorrentMetaInfo:
     def get_magnet_link(self, tracker_url):
         """Tạo magnet link."""
         info_hash = self.get_info_hash()
-        return f"magnet:?xt=urn:btih:{info_hash}&tr={tracker_url}"
+        return f"magnet:?xt=urn:btih:{info_hash}&tr={tracker_url}&dn={self.info['name']}"
 
     @staticmethod
     def parse_magnet_link(magnet_link: str) -> dict:
@@ -66,6 +66,8 @@ class TorrentMetaInfo:
                     params["info_hash"] = value[9:]  # Bỏ "urn:btih:"
                 elif key == "tr":
                     params["tracker_url"] = value
+                elif key == "dn":  # Thêm parse tên file
+                    params["name"] = value
 
         if "info_hash" not in params:
             raise ValueError("Missing info_hash in magnet link")

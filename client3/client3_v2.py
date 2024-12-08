@@ -113,8 +113,11 @@ class Client:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
                 sock.connect((file_owner['ip'], file_owner['port']))
                 # Gửi request dạng JSON
-                request = json.dumps(filename)
-                sock.sendall(request.encode())
+                request = {
+                    "type": "get_size",
+                    "filename": filename
+                }
+                sock.sendall(json.dumps(request).encode())
 
                 data = sock.recv(1024)
                 response = json.loads(data.decode())
@@ -155,7 +158,7 @@ class Client:
                     }
                     self.downloaded_files[filename].append(chunk_info)
                     print(
-                        f"Đã nhận chunk từ {file_owner['peer_id']} thành công")
+                        f"Đã nhận chunk t�� {file_owner['peer_id']} thành công")
                 else:
                     print(
                         f"Lỗi khi tải từ {file_owner['peer_id']}: {response.get('message', 'Unknown error')}")
@@ -216,16 +219,17 @@ class Client:
             t.join()
 
     def download(self, magnet_link=None, file_name=None):
-        """Tải file từ các peer được cung cấp bởi Tracker."""
         """Tải file từ magnet link hoặc tên file."""
         if not magnet_link and not file_name:
             raise ValueError("Phải cung cấp magnet link hoặc tên file")
 
+        info_hash = None
         if magnet_link:
             try:
-                # Parse magnet link để lấy info_hash
+                # Parse magnet link để lấy info_hash và tên file
                 magnet_info = TorrentMetaInfo.parse_magnet_link(magnet_link)
                 info_hash = magnet_info["info_hash"]
+                file_name = magnet_info["name"]  # Lấy tên file từ magnet link
             except ValueError as e:
                 print(f"Lỗi magnet link: {e}")
                 return
@@ -246,15 +250,6 @@ class Client:
 
         if not self.peers:
             print("Không có peer nào có file này.")
-            return
-
-        # Gửi yêu cầu tới Tracker để lấy danh sách peer có file
-        response = self.send_request("get_peers", info_hash)
-        self.peers = response.get("peers", [])
-
-        # Kiểm tra nếu không có peer nào có file
-        if not self.peers:
-            print(f"Không có peer nào có file '{file_name}'.")
             return
 
         # Nếu có peer, tiến hành tải file
@@ -318,7 +313,7 @@ class Client:
                 threading.Thread(target=self.send_file_to_peer,
                                  args=(peer_socket,)).start()
             except Exception as e:
-                print(f"Lỗi trong quá trình xử lý yêu cầu từ peer: {e}")
+                print(f"Lỗi trong quá trình xử lý yêu c��u từ peer: {e}")
 
     def send_file_to_peer(self, peer_socket):
         """Gửi file cho một peer yêu cầu."""
@@ -327,46 +322,52 @@ class Client:
             request_data = peer_socket.recv(1024).decode()
             request = json.loads(request_data)
 
-            if isinstance(request, str):  # Nếu chỉ là tên file
-                file_name = request
-                # Gửi thông tin kích thước file
-                file_path = os.path.join(self.repo_folder, file_name)
-                if os.path.exists(file_path):
-                    file_size = os.path.getsize(file_path)
-                    response = {
-                        "status": "ok",
-                        "size": file_size
-                    }
-                    peer_socket.sendall(json.dumps(response).encode())
-                else:
-                    response = {
-                        "status": "error",
-                        "message": "File not found"
-                    }
-                    peer_socket.sendall(json.dumps(response).encode())
-
-            elif isinstance(request, dict):  # Nếu là request chunk
+            if isinstance(request, dict):
+                request_type = request.get("type")
                 file_name = request.get("filename")
-                chunk_range = request.get("range")
+
+                if not file_name:  # Kiểm tra tên file
+                    raise ValueError("Invalid filename")
+
                 file_path = os.path.join(self.repo_folder, file_name)
 
-                if os.path.exists(file_path):
-                    with open(file_path, "rb") as f:
-                        f.seek(chunk_range[0])
-                        chunk_size = chunk_range[1] - chunk_range[0]
-                        data = f.read(chunk_size)
-                        chunk_data = {
+                if request_type == "get_size":
+                    # Xử lý yêu cầu lấy kích thước file
+                    if os.path.exists(file_path):
+                        file_size = os.path.getsize(file_path)
+                        response = {
                             "status": "ok",
-                            "idx": -1,
-                            "data": data.hex()
+                            "size": file_size
                         }
-                        peer_socket.sendall(json.dumps(chunk_data).encode())
-                else:
-                    response = {
-                        "status": "error",
-                        "message": "File not found"
-                    }
+                    else:
+                        response = {
+                            "status": "error",
+                            "message": "File not found"
+                        }
                     peer_socket.sendall(json.dumps(response).encode())
+                    return
+
+                # Xử lý yêu cầu lấy chunk
+                chunk_range = request.get("range")
+                if chunk_range:
+                    if os.path.exists(file_path):
+                        with open(file_path, "rb") as f:
+                            f.seek(chunk_range[0])
+                            chunk_size = chunk_range[1] - chunk_range[0]
+                            data = f.read(chunk_size)
+                            chunk_data = {
+                                "status": "ok",
+                                "idx": -1,
+                                "data": data.hex()
+                            }
+                            peer_socket.sendall(
+                                json.dumps(chunk_data).encode())
+                    else:
+                        response = {
+                            "status": "error",
+                            "message": "File not found"
+                        }
+                        peer_socket.sendall(json.dumps(response).encode())
 
         except Exception as e:
             print(f"Lỗi khi gửi file cho peer: {e}")
@@ -424,9 +425,9 @@ class Client:
                 file_name = input("Nhập tên file cần upload: ")
                 self.upload(file_name)
             elif choice == "2":
-                file_name = input("Nhập tên file cần download: ")
-                self.download(file_name)
-                self.stop(file_name)  # Add self.stop here
+                magnet = input("Nhập magnet link cần download: ")
+                self.download(magnet)
+                # self.stop(file_name)  # Add self.stop here
             elif choice == "3":
                 file_name = input("Nhập tên file cần dừng chia sẻ: ")
                 self.stop(file_name)
